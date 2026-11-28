@@ -6,19 +6,28 @@ mkdir config
 cd config
 agec init
 cp stdout ../../identity
+exec git add .agec.yaml
+cp ../../metadata/index ../../index-before
 mkdir sub
 cd sub
 cp ../../../original secret
 
-# agec finds the nested config and its checkout-specific cache without running Git.
-mkdir $WORK/bin
-exec sh -c 'ln -s "$(command -v agec)" "$WORK/bin/agec"'
-env PATH=$WORK/bin
+# Simulate Git's ownership check without requiring a second OS user.
+env GIT_CONFIG_NOSYSTEM=1
+env GIT_CONFIG_GLOBAL=$WORK/gitconfig
+env GIT_TEST_ASSUME_DIFFERENT_OWNER=1
+env LC_ALL=C
+! exec git rev-parse --absolute-git-dir
+stderr 'dubious ownership'
 agec encrypt -u root secret
 cmp ../../../metadata/agec/objects/config/sub/secret ../../../original
+cmp ../../../metadata/index ../../../index-before
 rm ../../../metadata/agec/objects/config/sub/secret
 agec decrypt secret.age -i ../../../identity
 cmp secret ../../../original
+cmp ../../../metadata/index ../../../index-before
+! exec git rev-parse --absolute-git-dir
+stderr 'dubious ownership'
 
 -- gitfile --
 gitdir: ../metadata

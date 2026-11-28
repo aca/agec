@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -78,63 +79,26 @@ func (ctx *Context) readConfig() error {
 }
 
 func (ctx *Context) locateStore() error {
-	root, err := filepath.EvalSymlinks(ctx.RootDir)
+	gitPath := func(flag string) (string, error) {
+		// The config can be nested below an as-yet unknown checkout root.
+		// Limit the ownership exception to this read-only path lookup.
+		out, err := exec.Command("git", "-c", "safe.directory=*", "-C", ctx.RootDir, "rev-parse", flag).Output()
+		if err != nil {
+			return "", fmt.Errorf("git rev-parse %s: %w", flag, err)
+		}
+		return strings.TrimSuffix(string(out), "\n"), nil
+	}
+	dir, err := gitPath("--absolute-git-dir")
 	if err != nil {
 		return err
 	}
-	for checkout := root; ; checkout = filepath.Dir(checkout) {
-		dotGit := filepath.Join(checkout, ".git")
-		_, err := os.Lstat(dotGit)
-		if err == nil {
-			dir, err := resolveGitDir(dotGit)
-			if err != nil {
-				return err
-			}
-			prefix, err := filepath.Rel(checkout, root)
-			if err != nil {
-				return err
-			}
-			ctx.GitDir = dir
-			ctx.SecretStorePath = filepath.Join(dir, "agec", "objects", prefix)
-			return nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if filepath.Dir(checkout) == checkout {
-			return fmt.Errorf("could not find .git in %q or its parents", root)
-		}
-	}
-}
-
-func resolveGitDir(dotGit string) (string, error) {
-	info, err := os.Stat(dotGit)
+	prefix, err := gitPath("--show-prefix")
 	if err != nil {
-		return "", err
+		return err
 	}
-	dir := dotGit
-	if !info.IsDir() {
-		// Linked worktrees and submodules have a gitfile instead of a directory.
-		if !info.Mode().IsRegular() || info.Size() > 1<<20 {
-			return "", fmt.Errorf("invalid gitfile %q", dotGit)
-		}
-		data, err := os.ReadFile(dotGit)
-		if err != nil {
-			return "", err
-		}
-		target, ok := strings.CutPrefix(strings.TrimRight(string(data), "\r\n"), "gitdir: ")
-		if !ok || target == "" {
-			return "", fmt.Errorf("invalid gitfile %q", dotGit)
-		}
-		dir = target
-		if !filepath.IsAbs(dir) {
-			dir = filepath.Join(filepath.Dir(dotGit), dir)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(dir, "HEAD")); err != nil {
-		return "", err
-	}
-	return filepath.EvalSymlinks(dir)
+	ctx.GitDir = dir
+	ctx.SecretStorePath = filepath.Join(dir, "agec", "objects", prefix)
+	return nil
 }
 
 func (ctx *Context) WriteConfigFile() error {
