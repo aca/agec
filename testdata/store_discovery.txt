@@ -1,0 +1,26 @@
+mkdir repo
+cd repo
+exec git init -q --separate-git-dir=../metadata
+cp ../gitfile .git
+mkdir config
+cd config
+agec init
+cp stdout ../../identity
+mkdir sub
+cd sub
+cp ../../../original secret
+
+# agec finds the nested config and its checkout-specific cache without running Git.
+mkdir $WORK/bin
+exec sh -c 'ln -s "$(command -v agec)" "$WORK/bin/agec"'
+env PATH=$WORK/bin
+agec encrypt -u root secret
+cmp ../../../metadata/agec/objects/config/sub/secret ../../../original
+rm ../../../metadata/agec/objects/config/sub/secret
+agec decrypt secret.age -i ../../../identity
+cmp secret ../../../original
+
+-- gitfile --
+gitdir: ../metadata
+-- original --
+original

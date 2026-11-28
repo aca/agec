@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -79,24 +78,63 @@ func (ctx *Context) readConfig() error {
 }
 
 func (ctx *Context) locateStore() error {
-	gitPath := func(flag string) (string, error) {
-		out, err := exec.Command("git", "-C", ctx.RootDir, "rev-parse", flag).Output()
-		if err != nil {
-			return "", fmt.Errorf("git rev-parse %s: %w", flag, err)
+	root, err := filepath.EvalSymlinks(ctx.RootDir)
+	if err != nil {
+		return err
+	}
+	for checkout := root; ; checkout = filepath.Dir(checkout) {
+		dotGit := filepath.Join(checkout, ".git")
+		_, err := os.Lstat(dotGit)
+		if err == nil {
+			dir, err := resolveGitDir(dotGit)
+			if err != nil {
+				return err
+			}
+			prefix, err := filepath.Rel(checkout, root)
+			if err != nil {
+				return err
+			}
+			ctx.GitDir = dir
+			ctx.SecretStorePath = filepath.Join(dir, "agec", "objects", prefix)
+			return nil
 		}
-		return strings.TrimSuffix(string(out), "\n"), nil
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if filepath.Dir(checkout) == checkout {
+			return fmt.Errorf("could not find .git in %q or its parents", root)
+		}
 	}
-	dir, err := gitPath("--absolute-git-dir")
+}
+
+func resolveGitDir(dotGit string) (string, error) {
+	info, err := os.Stat(dotGit)
 	if err != nil {
-		return err
+		return "", err
 	}
-	prefix, err := gitPath("--show-prefix")
-	if err != nil {
-		return err
+	dir := dotGit
+	if !info.IsDir() {
+		// Linked worktrees and submodules have a gitfile instead of a directory.
+		if !info.Mode().IsRegular() || info.Size() > 1<<20 {
+			return "", fmt.Errorf("invalid gitfile %q", dotGit)
+		}
+		data, err := os.ReadFile(dotGit)
+		if err != nil {
+			return "", err
+		}
+		target, ok := strings.CutPrefix(strings.TrimRight(string(data), "\r\n"), "gitdir: ")
+		if !ok || target == "" {
+			return "", fmt.Errorf("invalid gitfile %q", dotGit)
+		}
+		dir = target
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(filepath.Dir(dotGit), dir)
+		}
 	}
-	ctx.GitDir = dir
-	ctx.SecretStorePath = filepath.Join(dir, "agec", "objects", prefix)
-	return nil
+	if _, err := os.Stat(filepath.Join(dir, "HEAD")); err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(dir)
 }
 
 func (ctx *Context) WriteConfigFile() error {
