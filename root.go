@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"filippo.io/age"
 	"filippo.io/age/agessh"
+	"github.com/rogpeppe/go-internal/lockedfile"
 	"github.com/spf13/cobra"
 )
 
@@ -26,8 +28,35 @@ func cmdMain() error {
 		return err
 	}
 
-	err = rootCmd.Execute()
-	return err
+	var unlock func()
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
+	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		switch cmd.Name() {
+		case "encrypt", "decrypt", "chown", "rm", "groupadd", "groupmod", "groupdel", "useradd", "usermod", "userdel":
+		default:
+			return nil
+		}
+		if ctx == nil {
+			return nil
+		}
+		if err := ctx.locateStore(); err != nil {
+			if cmd.Name() == "encrypt" || cmd.Name() == "decrypt" {
+				return err
+			}
+			return nil
+		}
+		// Serialize policy changes with the ciphertext and cache updates they govern.
+		unlock, err = lockedfile.MutexAt(filepath.Join(ctx.GitDir, "agec.lock")).Lock()
+		if err != nil {
+			return err
+		}
+		return ctx.readConfig()
+	}
+	return rootCmd.Execute()
 }
 
 func newRootCmd(ctx *Context, out io.Writer, args []string) (*cobra.Command, error) {
@@ -48,7 +77,7 @@ func newRootCmd(ctx *Context, out io.Writer, args []string) (*cobra.Command, err
 	f := cmd.PersistentFlags()
 	f.BoolP("verbose", "v", false, "verbose output for debugging purposes")
 	f.BoolVar(&versionFlag, "version", false, "print version")
-	f.Parse(args)
+	cmd.SetArgs(args)
 
 	cmd.AddCommand(
 		newInitCmd(ctx),

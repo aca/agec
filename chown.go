@@ -62,18 +62,14 @@ func runChown(opts *chownOpt) error {
 		}
 
 		ctx.Config.SaveSecret(secret)
-
-		fmt.Printf("ownership of %q updated\n", file)
-		ctx.Config.SaveSecret(secret)
-
-		// Remove encrypted file as it's owner has changed
-		err = os.Remove(file + ".age")
-		if err != nil && !os.IsNotExist(err) {
-			return err
-		}
 	}
-
-	return ctx.WriteConfigFile()
+	if err := ctx.WriteConfigFile(); err != nil {
+		return err
+	}
+	for _, file := range opts.Files {
+		fmt.Printf("ownership of %q updated\n", file)
+	}
+	return nil
 }
 
 func newChownCmd(ctx *Context) *cobra.Command {
@@ -97,11 +93,11 @@ func newChownCmd(ctx *Context) *cobra.Command {
 				return ErrConfigurationNotFound
 			}
 
-			if opts.Users == nil {
+			if opts.Users == nil && len(ctx.DefaultUsers) > 0 {
 				opts.Users = ctx.DefaultUsers
 			}
 
-			if opts.Groups == nil {
+			if opts.Groups == nil && len(ctx.DefaultGroups) > 0 {
 				opts.Groups = ctx.DefaultGroups
 			}
 

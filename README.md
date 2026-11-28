@@ -33,7 +33,7 @@ chmod +x ./agec
 sudo mv ./agec /usr/local/bin
 ```
 
-or build from source, agec requires go >= 1.18
+Building from source requires Go 1.26 or newer.
 ```
 go install github.com/aca/agec@main
 ```
@@ -83,7 +83,7 @@ agec chown -u aca -g '' secret.txt
 Re-encrypt it, but you won't be able to decrypt the secret as you are not the owner of secret anymore.
 ```
 agec encrypt secret.txt
-agec decrypt secret.txt.age # fail
+agec decrypt --force secret.txt.age # requires a current recipient identity
 ```
 
 List of available commands, and detailed usage.
@@ -91,3 +91,15 @@ List of available commands, and detailed usage.
 agec --help
 agec [command] --help
 ```
+
+## Local plaintext and Git
+
+Commit the encrypted `.age` file, its symlink, and `.agec.yaml`. The symlink lets applications open the secret at its usual path. Each checkout stores its own plaintext under its Git directory in `agec/objects`. The local `.agec/store` link resolves that directory in ordinary clones and linked worktrees. agec creates the local link and its Git ignore rule automatically. A successful encrypt or decrypt converts an older tracked link to the portable format.
+
+After cloning or adding a worktree, run `agec decrypt FILE.age` to populate an empty cache. Pass a directory to decrypt the secrets registered below it, including nested directories. For example, `agec decrypt config/prod/` selects the production subtree and `agec decrypt .` selects the current subtree. A directory run skips already decrypted files and reports any failures after processing the remaining files. Use `--force` to replace existing local edits. Cache directories use mode `0700` and plaintext files use `0600`. A filesystem backup that includes the Git directory can include plaintext.
+
+## Recipient changes
+
+The configuration exposes file paths, group memberships, and recipient public keys to repository readers. Review changes to recipients along with the ciphertext. When an agec command changes a file's effective recipient keys, it lists the affected file and records `needs_reencrypt: true` in the configuration. Run `agec encrypt FILE` for each listed file, then commit the updated configuration and ciphertext together. If you edited the policy YAML by hand, use `agec encrypt --force FILE`.
+
+Earlier commits and previously decrypted copies remain accessible to their original recipients. Rotate the underlying credential when removing someone's access to a live service.

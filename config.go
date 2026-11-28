@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"filippo.io/age"
 	"github.com/samber/lo"
@@ -28,9 +29,10 @@ type User struct {
 }
 
 type Secret struct {
-	Path   string   `json:"path"`
-	Groups []string `yaml:"groups"`
-	Users  []string `json:"users"`
+	NeedsReencrypt bool     `yaml:"needs_reencrypt,omitempty"`
+	Path           string   `json:"path"`
+	Groups         []string `yaml:"groups"`
+	Users          []string `json:"users"`
 }
 
 func (cfg *Config) AddUser(name string, recipients []string) error {
@@ -51,6 +53,11 @@ func (cfg *Config) AddGroup(name string, members []string) error {
 		return fmt.Errorf("group %q already exists", name)
 	}
 
+	for _, name := range members {
+		if !cfg.UserExists(name) {
+			return fmt.Errorf("unknown user %q", name)
+		}
+	}
 	cfg.Groups = append(cfg.Groups, Group{
 		Members: members,
 		Name:    name,
@@ -88,6 +95,9 @@ func (cfg *Config) RemoveGroup(name string) error {
 	}
 
 	cfg.Groups = groups
+	for i := range cfg.Secrets {
+		cfg.Secrets[i].Groups = slices.DeleteFunc(cfg.Secrets[i].Groups, func(g string) bool { return g == name })
+	}
 	return nil
 }
 
@@ -207,9 +217,9 @@ func (cfg *Config) UserExists(name string) bool {
 	return true
 }
 
-func (cfg *Config) GetRecipients(users []string, groups []string) ([]age.Recipient, error) {
+func (cfg *Config) recipientKeys(users, groups []string) ([]string, error) {
 	keys := []string{}
-	recs := []age.Recipient{}
+	users = slices.Clone(users)
 
 	for _, group := range groups {
 		g, err := cfg.GetGroup(group)
@@ -227,7 +237,16 @@ func (cfg *Config) GetRecipients(users []string, groups []string) ([]age.Recipie
 		keys = append(keys, u.Recipients...)
 	}
 
-	keys = lo.Uniq(keys)
+	slices.Sort(keys)
+	return slices.Compact(keys), nil
+}
+
+func (cfg *Config) GetRecipients(users, groups []string) ([]age.Recipient, error) {
+	keys, err := cfg.recipientKeys(users, groups)
+	if err != nil {
+		return nil, err
+	}
+	var recs []age.Recipient
 
 	for _, key := range keys {
 		rec, err := parseRecipient(key)

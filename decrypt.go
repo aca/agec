@@ -5,10 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"filippo.io/age"
 	"filippo.io/age/agessh"
@@ -18,49 +19,125 @@ import (
 type decryptOpt struct {
 	IdentityFile string
 	Identities   []age.Identity
-	FileArg      string
 	Force        bool
 	ctx          *Context
 }
 
-func sanitizeDecryptArg(arg string, workingDir string) (string, error) {
-	if filepath.Ext(arg) != ".age" {
-		return "", fmt.Errorf("%q is not valid encrypted file", arg)
-	}
+var errAlreadyDecrypted = errors.New("already decrypted; use --force to replace local edits")
 
-	fileInfo, err := os.Lstat(arg)
-	if err != nil {
-		return "", err
-	}
-
-	if !fileInfo.Mode().IsRegular() {
-		return "", fmt.Errorf("%q is not a regular file", arg)
-	}
-
-	if !filepath.IsAbs(arg) {
-		arg = filepath.Join(workingDir, arg)
-	}
-
-	relpath, err := filepath.Rel(workingDir, arg)
-	if err != nil {
-		return "", fmt.Errorf("fail to get relpath of %q: %v", arg, err)
-	}
-	return relpath, nil
-}
-
-func runDecrypt(opts *decryptOpt) error {
-	file := opts.FileArg
-
-	decryptedFileLinkPath := filepath.Join(opts.ctx.WorkingDir, strings.TrimSuffix(file, ".age"))
-	if !opts.Force && fileExists(decryptedFileLinkPath) {
-		return fmt.Errorf("skipping %q. Use --force to re-decrypt file", decryptedFileLinkPath)
-	}
-
-	relPath, err := filepath.Rel(opts.ctx.RootDir, decryptedFileLinkPath)
+func runDecrypt(opts *decryptOpt, arg string) error {
+	info, err := os.Stat(arg)
 	if err != nil {
 		return err
 	}
-	decryptedFilePath := filepath.Join(opts.ctx.SecretStorePath, relPath)
+	if !info.IsDir() {
+		if err := opts.loadIdentities(); err != nil {
+			return err
+		}
+		return decryptFile(opts, arg, false)
+	}
+
+	dir, err := filepath.Abs(arg)
+	if err != nil {
+		return err
+	}
+	dir, err = filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
+	paths, err := opts.ctx.secretsIn(dir)
+	if err != nil || len(paths) == 0 {
+		return err
+	}
+	if err := opts.loadIdentities(); err != nil {
+		return err
+	}
+	var failures []error
+	for _, path := range paths {
+		file := filepath.Join(dir, path+".age")
+		err := decryptFile(opts, file, true)
+		if errors.Is(err, errAlreadyDecrypted) {
+			log.Printf("skipping %q: %v", path, err)
+		} else if err != nil {
+			failures = append(failures, fmt.Errorf("%q: %w", file, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func decryptFile(opts *decryptOpt, file string, fromDirectory bool) error {
+	if filepath.Ext(file) != ".age" {
+		return fmt.Errorf("%q is not a valid encrypted file", file)
+	}
+	info, err := os.Lstat(file)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%q is not a regular file", file)
+	}
+	plain := strings.TrimSuffix(file, ".age")
+	p, err := opts.ctx.pathsFor(plain)
+	if err != nil {
+		return err
+	}
+	if fromDirectory && p.work != plain {
+		return fmt.Errorf("tracked path %q goes through a redirected directory", plain)
+	}
+	if err := opts.ctx.prepareStore(p); err != nil {
+		return err
+	}
+
+	var oldCache string
+	info, err = os.Lstat(p.work)
+	managedLink := false
+	if err == nil {
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			target, err := p.workLink()
+			if err != nil {
+				return err
+			}
+			managedLink = target == p.link || target == p.cache
+			if target == p.legacy && p.legacy != p.cache {
+				// Old nested configurations kept a separate cache below the config root.
+				resolved, err := filepath.EvalSymlinks(target)
+				switch {
+				case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+				case err != nil:
+					return err
+				case resolved != target:
+					return fmt.Errorf("existing plaintext at %q; refusing to replace it", p.work)
+				default:
+					legacyInfo, err := os.Lstat(target)
+					if err != nil {
+						return err
+					}
+					if !legacyInfo.Mode().IsRegular() {
+						return fmt.Errorf("invalid legacy cache %q", target)
+					}
+					if !opts.Force {
+						return fmt.Errorf("%s: %w", p.work, errAlreadyDecrypted)
+					}
+					oldCache = target
+				}
+			}
+		case !info.Mode().IsRegular() || !opts.Force:
+			return fmt.Errorf("existing file at %q; refusing to replace it", p.work)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if info, err := os.Lstat(p.cache); err == nil {
+		if managedLink && info.Mode().IsRegular() && !opts.Force {
+			return fmt.Errorf("%s: %w", p.work, errAlreadyDecrypted)
+		}
+		if !info.Mode().IsRegular() || !opts.Force {
+			return fmt.Errorf("existing cache at %q; use --force to re-decrypt a regular file", p.cache)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 
 	f, err := os.Open(file)
 	if err != nil {
@@ -73,35 +150,22 @@ func runDecrypt(opts *decryptOpt) error {
 		return fmt.Errorf("failed to decrypt %q: %v", file, err)
 	}
 
-	err = os.MkdirAll(filepath.Dir(decryptedFilePath), 0o777)
-	if err != nil && os.IsNotExist(err) {
+	if err := atomicWrite(p.cache, 0600, func(w io.Writer) error {
+		_, err := io.Copy(w, ager)
+		return err
+	}); err != nil {
+		return fmt.Errorf("decrypting %q: %w", file, err)
+	}
+
+	if err := p.installLink(); err != nil {
 		return err
 	}
-
-	dstFile, err := os.Create(decryptedFilePath)
-	if err != nil {
-		return err
+	if oldCache != "" {
+		if err := os.Remove(oldCache); err != nil {
+			return err
+		}
 	}
-	defer dstFile.Close()
-
-	_, err = io.Copy(dstFile, ager)
-	if err != nil {
-		return fmt.Errorf("failed to copy %q: %v", file, err)
-	}
-
-	
-	// relp, err := filepath.Rel(opts.ctx.WorkingDir, decryptedFilePath)
-	relp, err := filepath.Rel(filepath.Dir(filepath.Join(opts.ctx.WorkingDir, file)), decryptedFilePath)
-	if err != nil {
-		return err
-	}
-
-	err = os.Symlink(relp, decryptedFileLinkPath)
-	if err != nil && !os.IsExist(err) {
-		return err
-	}
-
-	fmt.Printf("decrypted %q\n", decryptedFileLinkPath)
+	fmt.Printf("decrypted %q\n", p.work)
 	return nil
 }
 
@@ -110,85 +174,83 @@ func newDecryptCmd(ctx *Context) *cobra.Command {
 		ctx: ctx,
 	}
 	cmd := &cobra.Command{
-		Use:   "decrypt",
+		Use:   "decrypt FILE.age|DIRECTORY",
 		Short: "Decrypt secrets tracked by agec",
 		Example: `  # By default, agec will try with key found in '~/.ssh/*'
-  agec decrypt secret.txt
+  agec decrypt secret.txt.age
   
   # Specify identity file to decrypt
-  agec decrypt secret.txt -i ~/.ssh/id_rsa
+  agec decrypt secret.txt.age -i ~/.ssh/id_rsa
 
   # or pass private key to stdin
-  cat ~/.ssh/id_rsa | agec decrypt secret.txt -i -
+  cat ~/.ssh/id_rsa | agec decrypt secret.txt.age -i -
   
-  # or set env AGEC_IDENTITY_FILE
-  AGEC_IDENTITY_FILE=~/.ssh/id_rsa agec decrypt secret.txt
+  # or set env AGEC_IDENTITY
+  AGEC_IDENTITY=~/.ssh/id_rsa agec decrypt secret.txt.age
   
   # decrypt all in current directory
-  fd --extension age | xargs agec decrypt`,
+  agec decrypt .
+
+  # decrypt tracked secrets under a specific directory
+  agec decrypt config/prod/`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.ExactArgs(1),
-		PreRunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			if ctx == nil {
 				return ErrConfigurationNotFound
 			}
-
-			if opts.IdentityFile == "" {
-				homedir, err := os.UserHomeDir()
-				if err != nil {
-					return err
-				}
-
-				sshdir := filepath.Join(homedir, ".ssh")
-
-				keyfiles, err := ioutil.ReadDir(sshdir)
-				if err != nil {
-					return err
-				}
-
-				for _, keyfile := range keyfiles {
-					if keyfile.IsDir() {
-						continue
-					}
-					ident, err := parseIdentitiesFile(filepath.Join(sshdir, keyfile.Name()))
-					if err != nil {
-						// TODO: debug log
-						continue
-					}
-					opts.Identities = append(opts.Identities, ident...)
-				}
-
-				if len(opts.Identities) == 0 {
-					return errors.New("failed to load identities from ~/.ssh, specify identity file")
-				}
-
-			} else {
-				ident, err := parseIdentitiesFile(opts.IdentityFile)
-				if err != nil {
-					return err
-				}
-				opts.Identities = append(opts.Identities, ident...)
-			}
-
-			var err error
-			opts.FileArg, err = sanitizeDecryptArg(args[0], ctx.WorkingDir)
-			if err != nil {
-				return err
-			}
-			return nil
+			return runDecrypt(opts, args[0])
 		},
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return runDecrypt(opts)
-		},
-		ValidArgsFunction: EncryptedFileCompletion(ctx),
+		ValidArgsFunction: cobra.FixedCompletions([]string{"age"}, cobra.ShellCompDirectiveFilterFileExt),
 	}
 
 	f := cmd.Flags()
 	f.StringVarP(&opts.IdentityFile, "identity", "i", os.Getenv("AGEC_IDENTITY"), "Specify identity file to decrypt file")
-	f.BoolVarP(&opts.Force, "force", "f", false, "Overwrite an existing encrypted file")
+	f.BoolVarP(&opts.Force, "force", "f", false, "Overwrite the existing local plaintext")
 
 	return cmd
+}
+
+func (opts *decryptOpt) loadIdentities() error {
+	if opts.IdentityFile == "" {
+		homedir, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+
+		sshdir := filepath.Join(homedir, ".ssh")
+
+		keyfiles, err := os.ReadDir(sshdir)
+		if err != nil {
+			return err
+		}
+
+		for _, keyfile := range keyfiles {
+			if keyfile.IsDir() {
+				continue
+			}
+			ident, err := parseIdentitiesFile(filepath.Join(sshdir, keyfile.Name()))
+			if err != nil {
+				// TODO: debug log
+				continue
+			}
+			opts.Identities = append(opts.Identities, ident...)
+		}
+
+		if len(opts.Identities) == 0 {
+			return errors.New("failed to load identities from ~/.ssh, specify identity file")
+		}
+
+	} else {
+		ident, err := parseIdentitiesFile(opts.IdentityFile)
+		if err != nil {
+			return err
+		}
+		opts.Identities = append(opts.Identities, ident...)
+	}
+
+	return nil
 }
 
 // https://github.com/FiloSottile/age/blob/cff70cffe2f665ef67cf243daafb064f0feb61a9/cmd/age/parse.go#L126

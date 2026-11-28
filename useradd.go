@@ -66,6 +66,7 @@ func newUserAddCmd(ctx *Context) *cobra.Command {
 				if err != nil {
 					return err
 				}
+				defer f.Close()
 				opts.Recipients, err = readRecipients(f)
 				if err != nil {
 					return err
@@ -100,6 +101,9 @@ func readRecipients(r io.Reader) (recs []string, err error) {
 		if strings.HasPrefix(line, "#") || line == "" {
 			continue
 		}
+		if _, err := parseRecipient(line); err != nil {
+			return nil, err
+		}
 		recs = append(recs, line)
 	}
 
@@ -107,5 +111,8 @@ func readRecipients(r io.Reader) (recs []string, err error) {
 		return nil, fmt.Errorf("failed to read recipients: %v", err)
 	}
 
+	if len(recs) == 0 {
+		return nil, errors.New("no recipients found")
+	}
 	return recs, nil
 }

@@ -1,48 +1,44 @@
 package main
 
 import (
-	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 )
 
-func fileExists(path string) bool {
-	_, err := os.Lstat(path)
-	return !errors.Is(err, os.ErrNotExist)
+// stageFile closes and syncs the temporary file before returning it for publication.
+func stageFile(dst string, mode os.FileMode, write func(io.Writer) error) (string, error) {
+	f, err := os.CreateTemp(filepath.Dir(dst), ".agec-tmp-*")
+	if err != nil {
+		return "", err
+	}
+	if err = write(f); err == nil {
+		err = f.Chmod(mode)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
 }
 
-func WriteFile(filename string, data []byte) (err error) {
-	f, err := os.CreateTemp(filepath.Dir(filename), filepath.Base(filename)+".tmp")
+func atomicWrite(dst string, mode os.FileMode, write func(io.Writer) error) error {
+	tmp, err := stageFile(dst, mode, write)
 	if err != nil {
 		return err
 	}
-	tmpName := f.Name()
-	defer func() {
-		if err != nil {
-			f.Close()
-			os.Remove(tmpName)
-		}
-	}()
-	if _, err := f.Write(data); err != nil {
-		return err
-	}
-	if runtime.GOOS != "windows" {
-		if err := f.Chmod(0o644); err != nil {
-			return err
-		}
-	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, filename)
+	defer os.Remove(tmp)
+	return os.Rename(tmp, dst)
 }
 
 func newGroupsCmd(ctx *Context) *cobra.Command {

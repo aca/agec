@@ -20,6 +20,11 @@ func runGroupMod(opts *groupModOpt) error {
 		return err
 	}
 
+	for _, user := range opts.Users {
+		if _, err := ctx.Config.GetUser(user); err != nil {
+			return err
+		}
+	}
 	if opts.Append {
 		g.Members = append(g.Members, opts.Users...)
 		g.Members = lo.Uniq(g.Members)
@@ -27,7 +32,8 @@ func runGroupMod(opts *groupModOpt) error {
 		g.Members = opts.Users
 	}
 
-	return opts.ctx.WriteConfigFile()
+	ctx.Config.SaveGroup(g)
+	return ctx.WriteConfigFile()
 }
 
 func newGroupModCmd(ctx *Context) *cobra.Command {

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"io/fs"
 	"path/filepath"
 	"strings"
 
@@ -42,39 +41,6 @@ func SecretCompletion(ctx *Context) func(cmd *cobra.Command, args []string, toCo
 				completions = append(completions, relpath)
 			}
 		}
-		return completions, cobra.ShellCompDirectiveDefault
-	}
-}
-
-func EncryptedFileCompletion(ctx *Context) func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		var candidates []string
-
-		filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-
-			if !d.Type().IsRegular() {
-				return nil
-			}
-
-			if filepath.Ext(path) != ".age" {
-				return nil
-			}
-
-			candidates = append(candidates, path)
-
-			return nil
-		})
-
-		var completions []string
-		for _, comp := range candidates {
-			if strings.HasPrefix(comp, toComplete) {
-				completions = append(completions, comp)
-			}
-		}
-
 		return completions, cobra.ShellCompDirectiveDefault
 	}
 }

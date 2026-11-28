@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 
 	"github.com/samber/lo"
@@ -29,7 +30,12 @@ func runUserMod(opts *userModOpt) error {
 		u.Recipients = opts.Recipients
 	}
 
-	if len(opts.Groups) != 0 {
+	if opts.Groups != nil {
+		for _, group := range opts.Groups {
+			if !config.GroupExists(group) {
+				return fmt.Errorf("unknown group %q", group)
+			}
+		}
 		config.Groups = lo.Map(config.Groups, func(g Group, _ int) Group {
 			if lo.Contains(opts.Groups, g.Name) {
 				g.Members = lo.Uniq(append(g.Members, opts.User))
@@ -85,6 +91,7 @@ func newUserModCmd(ctx *Context) *cobra.Command {
 				if err != nil {
 					return err
 				}
+				defer f.Close()
 				opts.Recipients, err = readRecipients(f)
 				if err != nil {
 					return err

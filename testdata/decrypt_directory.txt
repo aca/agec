@@ -1,0 +1,53 @@
+mkdir repo
+cd repo
+exec git init -q
+agec init
+cp stdout ../identity
+mkdir prod/nested prod-old
+cp ../sample prod/token
+cp ../sample 'prod/nested/db password'
+cp ../sample prod-old/token
+agec encrypt -u root prod/token
+agec encrypt -u root 'prod/nested/db password'
+agec encrypt -u root prod-old/token
+exec git add .
+exec git -c user.name=Test -c user.email=test@example.invalid commit -qm initial
+exec git clone -q . ../clone
+cd ../clone
+
+# Load the identity from stdin once for all registered secrets below prod.
+cp prod/token.age prod/untracked.age
+stdin ../identity
+agec decrypt -i - prod/
+cmp prod/token ../sample
+cmp 'prod/nested/db password' ../sample
+! exists .git/agec/objects/prod-old/token
+! exists prod/untracked
+
+# Repeated runs preserve edits unless --force is explicit.
+cd prod
+exec sh -c 'echo edited > token'
+agec decrypt -i ../../identity .
+stderr 'skipping'
+cmp token ../../edited
+agec decrypt -i ../../identity --force .
+cmp token ../../sample
+! exists ../.git/agec/objects/prod-old/token
+agec ls
+! stdout 'prod-old'
+
+# A missing ciphertext is reported; another registered secret still decrypts.
+rm token.age
+rm '../.git/agec/objects/prod/nested/db password'
+! agec decrypt -i ../../identity .
+stderr 'token.age'
+cmp 'nested/db password' ../../sample
+mkdir empty
+agec decrypt -i missing-identity empty
+! agec decrypt -i ../../identity ../..
+stderr 'outside'
+
+-- sample --
+sample
+-- edited --
+edited

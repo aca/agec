@@ -1,0 +1,76 @@
+mkdir repo
+cd repo
+exec git init -q
+agec init
+cp stdout ../identity
+mkdir sub
+cp ../original sub/secret
+agec encrypt -u root sub/secret
+exec git add .
+exec git ls-files --stage sub/secret
+stdout '^120000 '
+exec git ls-files .agec
+! stdout .
+exec git -c user.name=Test -c user.email=test@example.invalid commit -qm initial
+
+# The tracked link is portable. Each checkout gets its own plaintext.
+exec git clone -q . ../clone
+exec git worktree add -q --detach ../linked
+cd ../clone
+agec decrypt sub/secret.age -i ../identity
+cmp sub/secret ../original
+! agec decrypt sub/secret.age -i ../identity
+exec git status --porcelain
+! stdout .
+
+cd ../linked
+cd sub
+agec decrypt secret.age -i ../../identity
+cmp secret ../../original
+cd ..
+exec sh -c 'echo edited > sub/secret'
+agec encrypt --force sub/secret
+agec decrypt --force sub/secret.age -i ../identity
+cmp sub/secret ../edited
+cmp ../repo/sub/secret ../original
+exec git diff --exit-code -- sub/secret
+
+# A late authentication failure preserves an existing edit and private modes.
+exec sh -c 'echo local > sub/secret; echo damaged >> sub/secret.age'
+! agec decrypt --force sub/secret.age -i ../identity
+cmp sub/secret ../local
+exec ls -ldL sub/secret
+stdout '^-rw-------'
+exec ls -ldL .agec/store/sub
+stdout '^drwx------'
+
+# Old committed links can be opened on the first decrypt of a linked checkout.
+cd ../repo
+rm sub/secret
+symlink sub/secret -> ../.git/agec/objects/sub/secret
+exec git add sub/secret
+exec git -c user.name=Test -c user.email=test@example.invalid commit -qm legacy
+exec git worktree add -q --detach ../legacy
+cd ../legacy
+agec decrypt sub/secret.age -i ../identity
+cmp sub/secret ../original
+
+# A cache setup failure leaves a new input readable and reports no success.
+cd ..
+mkdir blocked
+cd blocked
+exec git init -q
+agec init
+cp ../original secret
+cp ../original .git/agec
+! agec encrypt -u root secret
+! stdout 'encrypted'
+! exists secret.age
+cmp secret ../original
+
+-- original --
+original
+-- edited --
+edited
+-- local --
+local

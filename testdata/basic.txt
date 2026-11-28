@@ -9,7 +9,28 @@ stdout 'this is secret file'
 agec ls
 stdout 'secret.txt\n'
 
-agec chown -u john secret.txt
+# Recipient changes only mark secrets whose effective keys changed.
+cp secret.txt unshared
+agec encrypt unshared -u aca
+agec groupadd ops -u aca
+agec chown -u '' -g ops secret.txt
+agec groupmod ops -a -u john
+stderr 'recipients changed for "secret.txt"'
+grep 'needs_reencrypt: true' .agec.yaml
+agec encrypt unshared
+stderr 'skipping "unshared"'
+cp secret.txt.age before.age
+agec groupmod ops -u john
+agec groups john
+stdout 'ops'
+! agec groupmod ops -u unknown
+cmp secret.txt.age before.age
+agec encrypt secret.txt
+! grep 'needs_reencrypt' .agec.yaml
+agec decrypt secret.txt.age -i john.key --force
+! agec decrypt secret.txt.age -i key --force
+
+agec chown -u john -g '' secret.txt
 agec encrypt secret.txt --force
 ! agec decrypt secret.txt.age -i key --force
 
@@ -33,7 +54,7 @@ agec decrypt secret.txt.age -i key --force
  
 agec ls
 stdout 'secret.txt\n'
-agec rm secret.txt
+agec rm secret.txt unshared
 agec ls
 stdout ''
  
