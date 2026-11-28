@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -26,55 +29,116 @@ type decryptOpt struct {
 var errAlreadyDecrypted = errors.New("already decrypted; use --force to replace local edits")
 
 func runDecrypt(opts *decryptOpt, arg string) error {
+	arg, err := filepath.Abs(arg)
+	if err != nil {
+		return err
+	}
 	info, err := os.Stat(arg)
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() {
-		if err := opts.loadIdentities(); err != nil {
+	root, err := filepath.EvalSymlinks(opts.ctx.RootDir)
+	if err != nil {
+		return err
+	}
+	tracked := make(map[string]bool, len(opts.ctx.Config.Secrets))
+	for _, secret := range opts.ctx.Config.Secrets {
+		if filepath.IsLocal(secret.Path) {
+			tracked[filepath.Join(root, secret.Path+".age")] = true
+		}
+	}
+	if info.IsDir() {
+		return decryptDirectory(opts, arg, tracked)
+	}
+	source := arg
+	entry, err := os.Lstat(arg)
+	if err != nil {
+		return err
+	}
+	if entry.Mode()&os.ModeSymlink != 0 {
+		source, err = filepath.EvalSymlinks(arg)
+		if err != nil {
 			return err
 		}
-		return decryptFile(opts, arg, false)
-	}
-
-	dir, err := filepath.Abs(arg)
-	if err != nil {
-		return err
-	}
-	dir, err = filepath.EvalSymlinks(dir)
-	if err != nil {
-		return err
-	}
-	paths, err := opts.ctx.secretsIn(dir)
-	if err != nil || len(paths) == 0 {
-		return err
+		if !tracked[source] {
+			return fmt.Errorf("%q does not point to a tracked ciphertext", arg)
+		}
 	}
 	if err := opts.loadIdentities(); err != nil {
 		return err
 	}
-	var failures []error
+	return decryptFile(opts, arg, source, false)
+}
+
+func decryptDirectory(opts *decryptOpt, arg string, tracked map[string]bool) error {
+	dir, err := filepath.EvalSymlinks(arg)
+	if err != nil {
+		return err
+	}
+	paths, err := opts.ctx.secretsIn(dir)
+	if err != nil {
+		return err
+	}
+	files := make(map[string]string, len(paths))
 	for _, path := range paths {
 		file := filepath.Join(dir, path+".age")
-		err := decryptFile(opts, file, true)
-		if errors.Is(err, errAlreadyDecrypted) {
+		files[file] = file
+	}
+
+	var failures []error
+	recordError := func(path string, err error) {
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, errAlreadyDecrypted) {
 			log.Printf("skipping %q: %v", path, err)
-		} else if err != nil {
-			failures = append(failures, fmt.Errorf("%q: %w", file, err))
+		} else {
+			failures = append(failures, fmt.Errorf("%q: %w", path, err))
+		}
+	}
+	err = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			recordError(path, err)
+			return nil
+		}
+		if entry.IsDir() && (strings.EqualFold(entry.Name(), ".git") || strings.EqualFold(entry.Name(), localDir)) {
+			return filepath.SkipDir
+		}
+		if entry.Type()&os.ModeSymlink == 0 || filepath.Ext(path) != ".age" {
+			return nil
+		}
+		source, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			delete(files, path)
+			recordError(path, err)
+		} else if tracked[source] {
+			files[path] = source
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(files) != 0 {
+		if err := opts.loadIdentities(); err != nil {
+			return err
+		}
+	}
+	for _, file := range slices.Sorted(maps.Keys(files)) {
+		if err := decryptFile(opts, file, files[file], true); err != nil {
+			recordError(file, err)
 		}
 	}
 	return errors.Join(failures...)
 }
 
-func decryptFile(opts *decryptOpt, file string, fromDirectory bool) error {
+func decryptFile(opts *decryptOpt, file, source string, fromDirectory bool) error {
 	if filepath.Ext(file) != ".age" {
 		return fmt.Errorf("%q is not a valid encrypted file", file)
 	}
-	info, err := os.Lstat(file)
+	info, err := os.Lstat(source)
 	if err != nil {
 		return err
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%q is not a regular file", file)
+		return fmt.Errorf("%q is not a regular file", source)
 	}
 	plain := strings.TrimSuffix(file, ".age")
 	p, err := opts.ctx.pathsFor(plain)
@@ -83,6 +147,16 @@ func decryptFile(opts *decryptOpt, file string, fromDirectory bool) error {
 	}
 	if fromDirectory && p.work != plain {
 		return fmt.Errorf("tracked path %q goes through a redirected directory", plain)
+	}
+	if source != file {
+		target := strings.TrimSuffix(source, ".age")
+		paths, err := opts.ctx.pathsFor(target)
+		if err != nil {
+			return err
+		}
+		if paths.work != target {
+			return fmt.Errorf("ciphertext target %q goes through a redirected directory", source)
+		}
 	}
 	if err := opts.ctx.prepareStore(p); err != nil {
 		return err
@@ -122,7 +196,7 @@ func decryptFile(opts *decryptOpt, file string, fromDirectory bool) error {
 					oldCache = target
 				}
 			}
-		case !info.Mode().IsRegular() || !opts.Force:
+		case !info.Mode().IsRegular() || !opts.Force || source != file:
 			return fmt.Errorf("existing file at %q; refusing to replace it", p.work)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -139,7 +213,7 @@ func decryptFile(opts *decryptOpt, file string, fromDirectory bool) error {
 		return err
 	}
 
-	f, err := os.Open(file)
+	f, err := os.Open(source)
 	if err != nil {
 		return err
 	}

@@ -1,0 +1,58 @@
+mkdir repo
+cd repo
+exec git init -q
+agec init
+cp stdout ../identity
+mkdir 1 2/nested
+cp ../original 1/xxx
+agec encrypt -u root 1/xxx
+rm .git/agec/objects/1/xxx
+symlink 2/xxx.age -> ../1/xxx.age
+symlink 2/nested/alias.age -> ../xxx.age
+cp 1/xxx.age 1/untracked.age
+symlink 2/untracked.age -> ../1/untracked.age
+cp 1/xxx.age ../outside.age
+symlink 2/outside.age -> ../../outside.age
+
+# Decrypt into the requested subtree, including a chain of links.
+agec decrypt ./2 -i ../identity
+cmp 2/xxx ../original
+cmp 2/nested/alias ../original
+! exists .git/agec/objects/1/xxx
+! exists 2/untracked
+! exists 2/outside
+exec readlink 2/xxx.age
+stdout '^../1/xxx.age$'
+
+# Repeat, force and explicit alias paths follow normal cache semantics.
+exec sh -c 'echo edited > 2/xxx'
+agec decrypt ./2 -i ../identity
+stderr 'skipping'
+cmp 2/xxx ../edited
+agec decrypt --force 2/xxx.age -i ../identity
+cmp 2/xxx ../original
+! agec decrypt 2/outside.age -i ../identity
+! exists 2/outside
+
+# A discovered alias cannot replace an unrelated file, even under --force.
+symlink 2/conflict.age -> ../1/xxx.age
+cp ../edited 2/conflict
+! agec decrypt --force ./2 -i ../identity
+cmp 2/conflict ../edited
+rm 2/conflict.age
+
+# Permission failures on one source do not stop other aliases from decrypting.
+cp ../edited 1/private
+agec encrypt -u root 1/private
+symlink 2/private.age -> ../1/private.age
+chmod 0000 1/private.age
+rm .git/agec/objects/2/xxx
+agec decrypt ./2 -i ../identity
+cmp 2/xxx ../original
+exec sh -c 'test -r 1/private.age || test ! -e 2/private'
+chmod 0600 1/private.age
+
+-- original --
+original
+-- edited --
+edited

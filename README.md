@@ -96,7 +96,9 @@ agec [command] --help
 
 Commit the encrypted `.age` file, its symlink, and `.agec.yaml`. The symlink lets applications open the secret at its usual path. Each checkout stores its own plaintext under its Git directory in `agec/objects`. The local `.agec/store` link resolves that directory in ordinary clones and linked worktrees. agec creates the local link and its Git ignore rule automatically. A successful encrypt or decrypt converts an older tracked link to the portable format.
 
-After cloning or adding a worktree, run `agec decrypt FILE.age` to populate an empty cache. Pass a directory to decrypt the secrets registered below it, including nested directories. For example, `agec decrypt config/prod/` selects the production subtree and `agec decrypt .` selects the current subtree. A directory run skips already decrypted files and reports any failures after processing the remaining files. Use `--force` to replace existing local edits. Cache directories use mode `0700` and plaintext files use `0600`. A filesystem backup that includes the Git directory can include plaintext.
+After cloning or adding a worktree, run `agec decrypt FILE.age` to populate an empty cache. Pass a directory to decrypt the secrets registered below it, including nested directories. For example, `agec decrypt config/prod/` selects the production subtree and `agec decrypt .` selects the current subtree. A directory run skips already decrypted files and entries with filesystem permission errors. It reports other failures after processing the remaining files. Use `--force` to replace existing local edits. Cache directories use mode `0700` and plaintext files use `0600`. A filesystem backup that includes the Git directory can include plaintext.
+
+Directory decryption also follows `.age` file symlinks whose final target is a registered ciphertext in the same agec configuration. For example, if `2/xxx.age` points to `../1/xxx.age`, running `agec decrypt ./2` makes the plaintext available at `2/xxx`. Each alias has its own local cache entry. Directory symlinks encountered during the scan are skipped.
 
 ## Recipient changes
 
