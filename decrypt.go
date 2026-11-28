@@ -5,12 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"log"
-	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 
@@ -27,107 +23,6 @@ type decryptOpt struct {
 }
 
 var errAlreadyDecrypted = errors.New("already decrypted; use --force to replace local edits")
-
-func runDecrypt(opts *decryptOpt, arg string) error {
-	arg, err := filepath.Abs(arg)
-	if err != nil {
-		return err
-	}
-	info, err := os.Stat(arg)
-	if err != nil {
-		return err
-	}
-	root, err := filepath.EvalSymlinks(opts.ctx.RootDir)
-	if err != nil {
-		return err
-	}
-	tracked := make(map[string]bool, len(opts.ctx.Config.Secrets))
-	for _, secret := range opts.ctx.Config.Secrets {
-		if filepath.IsLocal(secret.Path) {
-			tracked[filepath.Join(root, secret.Path+".age")] = true
-		}
-	}
-	if info.IsDir() {
-		return decryptDirectory(opts, arg, tracked)
-	}
-	source := arg
-	entry, err := os.Lstat(arg)
-	if err != nil {
-		return err
-	}
-	if entry.Mode()&os.ModeSymlink != 0 {
-		source, err = filepath.EvalSymlinks(arg)
-		if err != nil {
-			return err
-		}
-		if !tracked[source] {
-			return fmt.Errorf("%q does not point to a tracked ciphertext", arg)
-		}
-	}
-	if err := opts.loadIdentities(); err != nil {
-		return err
-	}
-	return decryptFile(opts, arg, source, false)
-}
-
-func decryptDirectory(opts *decryptOpt, arg string, tracked map[string]bool) error {
-	dir, err := filepath.EvalSymlinks(arg)
-	if err != nil {
-		return err
-	}
-	paths, err := opts.ctx.secretsIn(dir)
-	if err != nil {
-		return err
-	}
-	files := make(map[string]string, len(paths))
-	for _, path := range paths {
-		file := filepath.Join(dir, path+".age")
-		files[file] = file
-	}
-
-	var failures []error
-	recordError := func(path string, err error) {
-		if errors.Is(err, os.ErrPermission) || errors.Is(err, errAlreadyDecrypted) {
-			log.Printf("skipping %q: %v", path, err)
-		} else {
-			failures = append(failures, fmt.Errorf("%q: %w", path, err))
-		}
-	}
-	err = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			recordError(path, err)
-			return nil
-		}
-		if entry.IsDir() && (strings.EqualFold(entry.Name(), ".git") || strings.EqualFold(entry.Name(), localDir)) {
-			return filepath.SkipDir
-		}
-		if entry.Type()&os.ModeSymlink == 0 || filepath.Ext(path) != ".age" {
-			return nil
-		}
-		source, err := filepath.EvalSymlinks(path)
-		if err != nil {
-			delete(files, path)
-			recordError(path, err)
-		} else if tracked[source] {
-			files[path] = source
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if len(files) != 0 {
-		if err := opts.loadIdentities(); err != nil {
-			return err
-		}
-	}
-	for _, file := range slices.Sorted(maps.Keys(files)) {
-		if err := decryptFile(opts, file, files[file], true); err != nil {
-			recordError(file, err)
-		}
-	}
-	return errors.Join(failures...)
-}
 
 func decryptFile(opts *decryptOpt, file, source string, fromDirectory bool) error {
 	if filepath.Ext(file) != ".age" {
@@ -244,9 +139,7 @@ func decryptFile(opts *decryptOpt, file, source string, fromDirectory bool) erro
 }
 
 func newDecryptCmd(ctx *Context) *cobra.Command {
-	opts := &decryptOpt{
-		ctx: ctx,
-	}
+	opts := &decryptOpt{ctx: ctx}
 	cmd := &cobra.Command{
 		Use:   "decrypt FILE.age|DIRECTORY",
 		Short: "Decrypt secrets tracked by agec",
@@ -271,9 +164,6 @@ func newDecryptCmd(ctx *Context) *cobra.Command {
 		SilenceErrors: true,
 		Args:          cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if ctx == nil {
-				return ErrConfigurationNotFound
-			}
 			return runDecrypt(opts, args[0])
 		},
 		ValidArgsFunction: cobra.FixedCompletions([]string{"age"}, cobra.ShellCompDirectiveFilterFileExt),

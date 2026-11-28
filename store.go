@@ -22,6 +22,15 @@ type secretPaths struct {
 	legacy string
 }
 
+func isStorePath(path string) bool {
+	for _, part := range strings.Split(path, string(filepath.Separator)) {
+		if strings.EqualFold(part, ".git") || strings.EqualFold(part, localDir) {
+			return true
+		}
+	}
+	return false
+}
+
 func (ctx *Context) pathsFor(name string) (secretPaths, error) {
 	var p secretPaths
 	abs, err := filepath.Abs(name)
@@ -44,10 +53,8 @@ func (ctx *Context) pathsFor(name string) (secretPaths, error) {
 	if !filepath.IsLocal(p.rel) || p.rel == "." || strings.EqualFold(p.rel, defaultConfigFilename) {
 		return p, fmt.Errorf("invalid secret path %q", name)
 	}
-	for _, component := range strings.Split(p.rel, string(filepath.Separator)) {
-		if strings.EqualFold(component, ".git") || strings.EqualFold(component, localDir) {
-			return p, fmt.Errorf("reserved secret path %q", name)
-		}
+	if isStorePath(p.rel) {
+		return p, fmt.Errorf("reserved secret path %q", name)
 	}
 	p.cache = filepath.Join(ctx.SecretStorePath, p.rel)
 	p.legacy = filepath.Join(root, ".git", "agec", "objects", p.rel)

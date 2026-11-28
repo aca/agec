@@ -6,27 +6,16 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"filippo.io/age"
 	"filippo.io/age/agessh"
-	"github.com/rogpeppe/go-internal/lockedfile"
 	"github.com/spf13/cobra"
 )
 
 func cmdMain() error {
-	ctx, err := initContext()
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrConfigurationNotFound) {
-			return err
-		}
-	}
-
-	rootCmd, err := newRootCmd(ctx, os.Stdout, os.Args[1:])
-	if err != nil {
-		return err
-	}
+	ctx, configErr := initContext()
+	rootCmd := newRootCmd(ctx, os.Args[1:])
 
 	var unlock func()
 	defer func() {
@@ -35,8 +24,15 @@ func cmdMain() error {
 		}
 	}()
 	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		if cmd.Name() == "decrypt" {
+			// Decryption locks each linked project separately.
+			return nil
+		}
+		if configErr != nil && !errors.Is(configErr, os.ErrNotExist) && !errors.Is(configErr, ErrConfigurationNotFound) {
+			return configErr
+		}
 		switch cmd.Name() {
-		case "encrypt", "decrypt", "chown", "rm", "groupadd", "groupmod", "groupdel", "useradd", "usermod", "userdel":
+		case "encrypt", "chown", "rm", "groupadd", "groupmod", "groupdel", "useradd", "usermod", "userdel":
 		default:
 			return nil
 		}
@@ -44,22 +40,19 @@ func cmdMain() error {
 			return nil
 		}
 		if err := ctx.locateStore(); err != nil {
-			if cmd.Name() == "encrypt" || cmd.Name() == "decrypt" {
+			if cmd.Name() == "encrypt" {
 				return err
 			}
 			return nil
 		}
-		// Serialize policy changes with the ciphertext and cache updates they govern.
-		unlock, err = lockedfile.MutexAt(filepath.Join(ctx.GitDir, "agec.lock")).Lock()
-		if err != nil {
-			return err
-		}
-		return ctx.readConfig()
+		var err error
+		unlock, err = ctx.lockConfig()
+		return err
 	}
 	return rootCmd.Execute()
 }
 
-func newRootCmd(ctx *Context, out io.Writer, args []string) (*cobra.Command, error) {
+func newRootCmd(ctx *Context, args []string) *cobra.Command {
 	versionFlag := false
 	cmd := &cobra.Command{
 		Use:           "agec",
@@ -100,7 +93,7 @@ func newRootCmd(ctx *Context, out io.Writer, args []string) (*cobra.Command, err
 		newGroupsCmd(ctx),
 	)
 
-	return cmd, nil
+	return cmd
 }
 
 func parseRecipient(arg string) (age.Recipient, error) {

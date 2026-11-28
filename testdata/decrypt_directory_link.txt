@@ -1,0 +1,79 @@
+mkdir repo
+cd repo
+exec git init -q
+agec init
+cp stdout ../identity
+mkdir prod/nested other
+cp ../sample prod/nested/secret
+cp ../sample other/secret
+agec encrypt -u root prod/nested/secret
+agec encrypt -u root other/secret
+rm .git/agec/objects/prod/nested/secret .git/agec/objects/other/secret
+symlink prod/other -> ../other
+
+# Follow nested directory links, including duplicate and cyclic paths.
+symlink prod/also-other -> ../other
+symlink other/back -> ../prod
+symlink prod/cycle-a -> cycle-b
+symlink prod/cycle-b -> cycle-a
+symlink x -> prod
+agec decrypt ./x -i ../identity
+stdout -count=1 'decrypted ".*other/secret"'
+cmp x/nested/secret ../sample
+cmp x/also-other/secret ../sample
+rm .git/agec/objects/prod/nested/secret
+
+# The caller can be outside any agec project. Relative key paths use the caller's cwd.
+cd ..
+symlink x -> repo/x
+agec decrypt ./x/ -i identity
+cmp x/nested/secret sample
+cmp x/other/secret sample
+rm repo/.git/agec/objects/prod/nested/secret
+
+# Select the target's configuration and lock even if the caller has its own.
+mkdir caller
+cd caller
+agec init
+cp stdout ../local-key
+symlink x -> ../repo/prod
+agec decrypt ./x -i ../identity
+cmp x/nested/secret ../sample
+cmp x/other/secret ../sample
+
+# A traversal can cross configurations through an unconfigured intermediate directory.
+exec git init -q
+mkdir local browse ../bridge
+cp ../sample local/private
+agec encrypt -u root local/private
+rm .git/agec/objects/local/private
+symlink browse/bridge -> ../../bridge
+symlink ../bridge/remote -> ../repo/prod
+symlink browse/local -> ../local
+rm ../repo/.git/agec/objects/prod/nested/secret
+# Use the remote identity to exercise nested links in another checkout. The local
+# secret cannot decrypt with this key, but processing must continue in both projects.
+! agec decrypt ./browse -i ../identity
+stderr 'failed to decrypt'
+cmp browse/bridge/remote/nested/secret ../sample
+! exists local/private
+
+# A single stdin stream serves both project locks.
+exec sh -c 'cat ../local-key ../identity > ../identities'
+stdin ../identities
+agec decrypt --force -i - browse
+cmp browse/local/private ../sample
+cmp browse/bridge/remote/nested/secret ../sample
+
+# A filename without .age selects its registered physical target, also across projects.
+mkdir files
+symlink files/remote -> ../../repo/prod/nested/secret.age
+rm ../repo/.git/agec/objects/prod/nested/secret
+agec decrypt files -i ../identity
+cmp ../repo/prod/nested/secret ../sample
+rm ../repo/.git/agec/objects/prod/nested/secret
+agec decrypt files/remote -i ../identity
+cmp ../repo/prod/nested/secret ../sample
+
+-- sample --
+sample

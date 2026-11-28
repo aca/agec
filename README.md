@@ -98,7 +98,9 @@ Commit the encrypted `.age` file, its symlink, and `.agec.yaml`. The symlink let
 
 After cloning or adding a worktree, run `agec decrypt FILE.age` to populate an empty cache. Pass a directory to decrypt the secrets registered below it, including nested directories. For example, `agec decrypt config/prod/` selects the production subtree and `agec decrypt .` selects the current subtree. A directory run skips already decrypted files and entries with filesystem permission errors. It reports other failures after processing the remaining files. Use `--force` to replace existing local edits. Cache directories use mode `0700` and plaintext files use `0600`. A filesystem backup that includes the Git directory can include plaintext.
 
-Directory decryption also follows `.age` file symlinks whose final target is a registered ciphertext in the same agec configuration. For example, if `2/xxx.age` points to `../1/xxx.age`, running `agec decrypt ./2` makes the plaintext available at `2/xxx`. Each alias has its own local cache entry. Directory symlinks encountered during the scan are skipped.
+Decryption follows file and directory symlinks at any depth. It visits each physical directory once and checks each linked ciphertext against the target project’s `.agec.yaml`. For example, if `x/config` points to another checkout’s `prod` directory, `agec decrypt ./x` decrypts the registered files in `prod`, and the plaintext is accessible through `x/config`.
+
+Within one project, a file link such as `2/xxx.age` pointing to `../1/xxx.age` keeps its own plaintext at `2/xxx`. A file link with another extension or pointing into a different project decrypts at the registered target’s plaintext path. Relative identity paths are resolved from the caller’s working directory.
 
 ## Recipient changes
 

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/rogpeppe/go-internal/lockedfile"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -29,19 +30,17 @@ type Context struct {
 }
 
 func initContext() (*Context, error) {
-	var err error
-
-	ctx := &Context{
-		DefaultUsers:  []string{},
-		DefaultGroups: []string{},
-	}
-
-	ctx.WorkingDir, err = os.Getwd()
+	dir, err := os.Getwd()
 	if err != nil {
 		return nil, err
 	}
+	ctx := &Context{
+		DefaultUsers:  []string{},
+		DefaultGroups: []string{},
+		WorkingDir:    dir,
+	}
 
-	rootConfig, err := ctx.getRootConfig()
+	rootConfig, err := findRootConfig(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -101,6 +100,19 @@ func (ctx *Context) locateStore() error {
 	return nil
 }
 
+// lockConfig serializes policy changes with ciphertext and cache updates.
+func (ctx *Context) lockConfig() (func(), error) {
+	unlock, err := lockedfile.MutexAt(filepath.Join(ctx.GitDir, "agec.lock")).Lock()
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.readConfig(); err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
+}
+
 func (ctx *Context) WriteConfigFile() error {
 	var affected []string
 	for i := range ctx.Config.Secrets {
@@ -130,8 +142,7 @@ func (ctx *Context) WriteConfigFile() error {
 
 var ErrConfigurationNotFound = errors.New("failed to find root config, reached max depth")
 
-func (ctx *Context) getRootConfig() (string, error) {
-	d := ctx.WorkingDir
+func findRootConfig(d string) (string, error) {
 	for i := 0; i < 50; i++ {
 		fpath := filepath.Join(d, defaultConfigFilename)
 		_, err := os.Lstat(fpath)
